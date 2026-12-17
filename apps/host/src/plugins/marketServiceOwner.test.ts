@@ -26,7 +26,10 @@ import { createHostServerApi } from '../server-api.js';
 import { lifoCleanup } from '../test-support/cleanup.mjs';
 import type { MarketInstallAccess } from './market-install.js';
 import { createHostPluginRuntime } from './runtime.js';
-import { createHostMarketServiceOwner } from './marketServiceOwner.js';
+import { ghostInstallApprovalToken } from '../../../desktop/src/shared/ghost.js';
+import { PLUGIN_COLLECTION, REMOTE_RESOURCE_PROTOCOL_VERSION } from '@cindy/device-link';
+import { createHostRemotePluginManagement } from './remote-management.js';
+import { createHostRemoteMarket, createHostMarketServiceOwner } from './marketServiceOwner.js';
 
 const owner = 'market-reader';
 const id = 'c' + 'a'.repeat(24);
@@ -162,7 +165,7 @@ async function fixture(t: TestContext, options: { install?: boolean; legacy?: bo
       schemaVersion: 2, plugins: [plugin], windowStart: '2026-11-08T08:35:00.000Z', windowEnd: '2026-11-09T08:35:00.000Z',
     });
     if (hop.path.endsWith('/' + id)) return Response.json({
-      schemaVersion: 2, plugin: { ...plugin, currentRelease: { ...plugin.currentRelease, manifest: { ...manifest, namespace: null } } },
+      schemaVersion: 2, plugin: { ...plugin, currentRelease: { ...plugin.currentRelease, manifest: { ...manifest, version: plugin.currentRelease.version, namespace: null } } },
     });
     if (['/api/plugins', '/api/plugins/catalog', '/api/plugins/defaults'].includes(hop.path)) return Response.json(page);
     throw new Error('Unexpected market path');
@@ -204,7 +207,13 @@ async function fixture(t: TestContext, options: { install?: boolean; legacy?: bo
   };
   const commands = createHostMarketServiceOwner(ports);
   const target = () => commands['plugin-market:review-target'](open().request, { pluginId: id });
-  return { commands, open, state, manager, runtime, sent, target, hold, invalidate, endpoint, ledger, ports };
+  const context = {
+    profileDir: profile, currentAdmission: () => lease,
+    pluginLifecycleEnvironment: () => ({ runtime, log, packaged: true, seedRoots: () => [], provisionIdentity: () => null }),
+    localDbAdmission: { readOwnerStamp: getActiveDataOwnerPushStamp, isOwnerBoundaryPending: () => false,
+      profileHoldGeneration: () => state.generation, assertWritable: () => lease.assertCurrent() },
+  };
+  return { commands, open, state, manager, runtime, sent, target, hold, invalidate, endpoint, ledger, ports, base, plugin, context };
 }
 
 test('the nine market commands read an admitted profile without ledger recovery or installation writes', async t => {
@@ -899,4 +908,87 @@ test('the original document and its market must survive the last await even unde
     f.state.active = true;
     f.state.held = false;
   }
+});
+
+test('a standalone Host serves market requests only for the current controller', async t => {
+  const { ports, runtime, sent, state, context } = await fixture(t);
+  const market = createHostRemoteMarket({ ...ports, admission: null, sessionControlAdmission: undefined },
+    runtime, { ...context, currentAdmission: () => null }, async () => assert.fail('unexpected download'));
+  let active = true;
+  const read = () => market.read(() => active, () => market.service.query!({ counts: false }));
+  assert.equal((await read()).items[0]?.pluginId, id);
+  assert.equal((await market.read(() => active, () => market.service.detail(id))).pluginId, id);
+  const count = sent.length;
+  state.before = () => { active = false; };
+  await assert.rejects(read());
+  assert.equal(sent.length, count);
+});
+
+for (const standalone of [true, false]) test(
+  `remote market install and update verify consent and release on a ${standalone ? 'standalone' : 'handed-over'} Host`, async t => {
+  const { ports, runtime, state, ledger, base, plugin, context } = await fixture(t);
+  async function release(version: string, id: string) {
+    const file = await writeTestCindyPackage(path.join(base, version + '.cindy'), { ...manifest, version }, { 'main.js': '' });
+    const bytes = await fs.readFile(file);
+    Object.assign(plugin.currentRelease, { id, version, sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length });
+    return bytes;
+  }
+  let bytes = await release(version, releaseId);
+  const url = 'https://objects.invalid/package';
+  state.after = hop => hop.path.endsWith('/download') ? Response.json({
+    url, expiresAt: new Date(Date.now() + 60_000).toISOString(), pluginId: id, ghostId, releaseId: plugin.currentRelease.id, namespace: null,
+    sizeBytes: bytes.length, sha256: plugin.currentRelease.sha256,
+  }) : undefined;
+  const market = createHostRemoteMarket(
+    standalone ? { ...ports, admission: null, sessionControlAdmission: undefined } : ports,
+    runtime, standalone ? { ...context, currentAdmission: () => null } : context,
+    async (object, _, verify) => {
+      verify();
+      assert.equal(String(object), url);
+      return new Response(bytes);
+    });
+  const capture = () => () => true;
+  const management = createHostRemotePluginManagement({ runtime, market, capture, captureReceipt: capture, captureLink: capture });
+  t.after(() => management.invalidate());
+  const invoke = async (action: string, input: Record<string, unknown>, controllerDeviceId = 'original', target?: string) =>
+    (await management.provider.invoke({ controllerDeviceId }, {
+      collectionId: PLUGIN_COLLECTION, actionId: 'management:' + action, input,
+      ...(target ? { resourceRef: { collectionId: PLUGIN_COLLECTION, kind: 'plugin', id: target } } : {}),
+      client: { protocolVersion: REMOTE_RESOURCE_PROTOCOL_VERSION, primitives: ['plugin-capabilities'] },
+    })).result as { catalogPaging?: boolean; phase?: string; consent?: { requestId: string }; value?: { installed_version: string } };
+  assert.equal((await invoke('snapshot', { read: 'capabilities' })).catalogPaging, true);
+  await invoke('snapshot', { read: 'installed' });
+  async function install(expectedReleaseId: string, previous?: ReturnType<typeof runtime.manager.listReadOnly>[number]) {
+    const operationId = randomUUID();
+    await invoke('begin', { kind: 'install', operationId, pluginId: id, expectedReleaseId,
+      ...(previous ? { expectedInstalledApproval: ghostInstallApprovalToken(previous.approval) } : {}),
+    }, 'original', previous?.instanceKey);
+    const deadline = Date.now() + 5_000;
+    let pending;
+    do {
+      await new Promise(resolve => setImmediate(resolve));
+      pending = await invoke('operation', { operationId });
+    } while (pending.phase === 'running' && Date.now() < deadline);
+    if (!previous || pending.phase === 'confirmation') {
+      assert.equal(pending.phase, 'confirmation', JSON.stringify(pending));
+      assert.equal(runtime.manager.listReadOnly().length, previous ? 1 : 0);
+      const answer = { operationId, requestId: pending.consent!.requestId, confirmed: true };
+      await assert.rejects(invoke('answer', answer, 'other'));
+      await invoke('answer', answer);
+    }
+    await management.drain();
+    const receipt = await invoke('operation', { operationId });
+    assert.equal(receipt.phase, 'succeeded', JSON.stringify(receipt));
+    return receipt;
+  }
+  await install(releaseId);
+  assert.equal(ledger.installationForPlugin({ ghostId, namespace: null })?.releaseId, releaseId);
+  const installed = runtime.manager.listReadOnly()[0]!;
+  assert.equal(installed.approval.state, 'approved');
+  const next = 'c' + '2'.repeat(24);
+  bytes = await release('1.1.0', next);
+  const result = await install(next, installed);
+  assert.equal(result.value?.installed_version, '1.1.0');
+  assert.equal(ledger.installationForPlugin({ ghostId, namespace: null })?.releaseId, next);
+  assert.equal(runtime.manager.listReadOnly()[0]?.manifest.version, '1.1.0');
 });

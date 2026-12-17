@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
+import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getTableColumns, getTableName } from 'drizzle-orm';
@@ -116,9 +118,10 @@ test('Host serves plugin management to certified controllers and binds package c
     await fs.mkdir(commands, { recursive: true });
     await fs.writeFile(path.join(directory, 'ghost.json'), JSON.stringify({
       schemaVersion: 2, id, name: id, version: '1.0.0', kind: 'chip',
-      entry: 'main.js', slots: ['tool', 'skill'], tools: [{ name: 'run', description: 'Synthetic' }],
+      entry: 'main.js', settingsHtml: 'settings.html', slots: ['tool', 'skill'], tools: [{ name: 'run', description: 'Synthetic' }],
       skill: { items: [{ dir: 'skills/sample', name: 'sample', description: 'Fixture' }] },
     }));
+    await fs.writeFile(path.join(directory, 'settings.html'), '<h1>Settings</h1>');
     await fs.writeFile(path.join(directory, 'main.js'), '// test fixture\n');
     await fs.writeFile(path.join(commands, 'SKILL.md'), '---\nname: sample\ndescription: Fixture\n---\n\nContents\n');
     if (id === 'legacy-off') await fs.writeFile(path.join(directory, '.disabled'), '');
@@ -132,9 +135,11 @@ test('Host serves plugin management to certified controllers and binds package c
   assert.ok(await manager.verifyApprovedSkillSnapshot(legacy[0]));
   assert.ok(legacy[0].approvedSkillRoot);
   const executablePath = testChromiumExecutable();
+  const bridge = await build({ entryPoints: [fileURLToPath(new URL('../../../desktop/src/shared/ghostPageBridge.ts', import.meta.url))],
+    write: false, bundle: true, platform: 'browser', format: 'iife', globalName: 'CindyPluginBridge' });
   runtime = await createHostPluginRuntime({
     profileDir: profile, ownerId, manager,
-    assets: { bridgeSource: '', nodeWorker: null, libraryWorker: null, executablePath, close: async () => {} },
+    assets: { bridgeSource: bridge.outputFiles[0].text, nodeWorker: null, libraryWorker: null, executablePath, close: async () => {} },
     credentials: { read: () => null, write: () => {}, remove: () => {} },
     getLoginEmail: () => null, getSession: () => undefined, invalidateFileConfirmations() {}, requestFileConfirmation: async () => false,
     modelRouteSources: () => ({ localViews: async () => [], localAgents: () => [] }),
@@ -221,6 +226,34 @@ test('Host serves plugin management to certified controllers and binds package c
   assert.ok(detail.ok && !detail.result.actions.some(a => a.id.startsWith('open:')));
   const first = snapshot.ghosts[0];
   const approval = ghostInstallApprovalToken(first.approval);
+  let readSettings;
+  await t.test('settings are isolated by controller, approval and current installation', {
+    skip: executablePath ? false : chromiumUnavailable,
+  }, async () => {
+    assert.equal(snapshot.settingsPage, true);
+    const open = expectedInstalledApproval => desk.invoke(REMOTE_RESOURCE_INVOKE_CHANNEL, {
+      collectionId: PLUGIN_COLLECTION, actionId: 'settings:open', client: clientOptions,
+      resourceRef: resource(first.instanceKey), input: { expectedInstalledApproval },
+    });
+    assert.equal((await open(ghostInstallApprovalToken(legacy[1].approval))).ok, false);
+    const result = await open(approval);
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    const { pageId, entry, documentIsolation } = result.result.result;
+    assert.equal(documentIsolation, true);
+    assert.equal(entry, 'settings.html');
+    const command = (peer, command) => host.pluginSettings().settingsRequest(peer, { op: 'settings', id: pageId, command });
+    const asset = { kind: 'asset', path: entry, offset: 0 };
+    const send = input => command(desktopApi.identity.deviceId, input);
+    readSettings = () => send(asset);
+    await assert.rejects(command(phoneApi.identity.deviceId, asset));
+    assert.equal(Buffer.from((await readSettings()).base64, 'base64').toString(), '<h1>Settings</h1>');
+    await assert.rejects(send({ kind: 'fetch', method: 'GET', path: '//invalid' }));
+    const context = await send({ kind: 'fetch', method: 'GET', path: '/app-context' });
+    assert.equal(context.status, 200);
+    await send({ kind: 'subscribe', channels: ['settings-test'] });
+    await send({ kind: 'post', channel: 'settings-test', data: { test: true } });
+    assert.ok(Array.isArray((await send({ kind: 'poll', after: 0 })).events));
+  });
   const wrong = await phone.management('begin', { kind: 'enable', operationId: randomUUID(), expectedInstalledApproval: approval }, legacy[1].instanceKey);
   assert.equal(wrong.ok, false);
   assert.equal((await manager.listAsync())[1].enabled, false);
@@ -229,6 +262,7 @@ test('Host serves plugin management to certified controllers and binds package c
   await read(phone, 'begin', { kind: 'disable', operationId: disableId, expectedInstalledApproval: approval }, first.instanceKey);
   assert.equal((await until(() => read(phone, 'operation', { operationId: disableId }), result => result.phase !== 'running')).phase, 'succeeded');
   assert.equal((await manager.listAsync())[0].enabled, false);
+  if (readSettings) await assert.rejects(readSettings());
   assert.equal(snapshotWorkers, workersBeforeDisable, 'disabling must not launch a Skill snapshot worker');
   assert.ok(await manager.verifyApprovedSkillSnapshot((await manager.listAsync())[0]), 'disabling retains the approved Skill bytes');
 

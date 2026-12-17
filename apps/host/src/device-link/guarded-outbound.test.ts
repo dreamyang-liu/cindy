@@ -10,7 +10,7 @@ import test, { type TestContext } from 'node:test';
 
 import {
   DEVICE_LINK_CAPABILITY_AGENT_STATUS_BINARY_ONLY_V1, DEVICE_LINK_CAPABILITY_BACKGROUND_LINK_V1, DeviceLinkClient, LINK_OPEN_LOST,
-  PROTOCOL_VERSION, PROVIDER_SHARE_RELAY_CAPABILITY, parseProviderSharePeer, providerShareGuestPeer, providerShareHostPeer, type Envelope, type InvokePayload,
+  DL_SESSION_HANDOFF_CHANNEL, PROTOCOL_VERSION, PROVIDER_SHARE_RELAY_CAPABILITY, parseProviderSharePeer, providerShareGuestPeer, providerShareHostPeer, type Envelope, type InvokePayload,
 } from '@cindy/device-link';
 import {
   DEVICE_LINK_REVOCATION_COUNTS_V1, DeviceLinkRevocationError, type DeviceLinkReadTarget, type DeviceLinkRevocationCapture,
@@ -26,6 +26,7 @@ import { hostRuntimeLayout } from '../runtime-layout.mjs';
 import { createAvailabilityPolicy } from '../../../desktop/src/main/device-link/providerShareAvailabilityPolicyCore.js';
 import { createDeviceLinkSettingsStore } from '../../../desktop/src/main/device-link/settings-store.js';
 import { configureHostOwner } from '../agent/claude-auth.mjs';
+import { createHostDiagnosticsTools } from '../agent/host-diagnostics.js';
 import { createHostWorktreeLifecycle } from '../agent/worktree-lifecycle.js';
 import { createHostDeviceLink } from '../device-link.js';
 import { createHostService } from '../service.mjs';
@@ -147,7 +148,7 @@ async function startPeer(t: TestContext, url: string, name: string) {
   t.after(() => peer.stop());
   peer.start();
   await peer.waitUntilOnline(4_000);
-  return { state, replies, finish: (frame: Envelope) => peer.sendInvokeResult('host', frame.id!, { ok: true, result: CATALOG }),
+  return { state, replies, finish: (frame: Envelope, result: unknown = CATALOG) => peer.sendInvokeResult('host', frame.id!, { ok: true, result }),
     openToHost: () => peer.openLink('host', { controllerName: name, protocolVersion: PROTOCOL_VERSION, appVersion: 'fixture' }) };
 }
 
@@ -462,4 +463,110 @@ test('a Node Host declares read-only status and maps only an explicit binaryOnly
   assert.equal(fingerprint(profile), before);
   assert.deepEqual(calls.slice(0, 3), [['codex', true], ['codex', false], ['codex', false]]);
   assert.ok(calls.slice(3).every(([, binaryOnly]) => binaryOnly === true));
+});
+
+const task = { sessionId: 'account-task', agentKind: 'codex', workingDir: '/synthetic' };
+
+async function diagnosticFixture(t: TestContext) {
+  const base = await fixture(t, ['desk'], 'host');
+  const { host, peers } = base;
+  const desk = peers.desk!;
+  desk.state.hold = true;
+  const state = { current: true, caller: true, link: true };
+  const tools = createHostDiagnosticsTools({
+    localDeviceId: () => 'host', current: () => state.current,
+    link: () => state.link ? host : null,
+    captureCaller: id => () => id === task.sessionId && state.caller,
+    localPlugins: async pluginId => ({ ok: true, pluginId }),
+    localLogs: async options => ({ ok: true, options }),
+  });
+  async function reply(request: object, result: object) {
+    await until(() => desk.replies.size === 1);
+    const [frame] = desk.replies.values();
+    const payload = frame!.payload as InvokePayload;
+    assert.equal(payload.channel, DL_SESSION_HANDOFF_CHANNEL);
+    assert.deepEqual(payload.args, [request]);
+    desk.replies.clear();
+    desk.finish(frame!, result);
+  }
+  return { tools, host, state, reply, relay: base.relay, settle: () => base.settle(),
+    negotiate: () => reply({ action: 'task-action-capability' }, { hostDiagnosticsVersion: 1 }) };
+}
+
+test('Host diagnostics negotiate with the selected computer and preserve the redacted log filters', { timeout: 8_000 }, async t => {
+  const f = await diagnosticFixture(t);
+  const plugins = f.tools.getPluginRuntimeStatus({ device: ' desk ', pluginId: 'sample' }, task);
+  await f.negotiate();
+  await f.reply({ action: 'host-diagnostics-plugins', pluginId: 'sample' },
+    { ok: true, plugins: [{ id: 'sample' }], deviceId: 'other', scope: 'local' });
+  assert.deepEqual(await plugins, { ok: true, scope: 'remote', deviceId: 'desk', plugins: [{ id: 'sample' }] });
+  const options = { date: '2026-01-11', lines: 17, query: 'sample', level: 'warn' as const, scope: 'plugin' };
+  const logs = f.tools.readHostLogs({ device: 'desk', ...options }, task);
+  await f.negotiate();
+  await f.reply({ action: 'host-diagnostics-logs', options }, { ok: true, redacted: true, entries: [] });
+  assert.deepEqual(await logs, { ok: true, scope: 'remote', deviceId: 'desk', redacted: true, entries: [] });
+  await f.settle();
+});
+
+test('Host diagnostics never forward non-diagnostic writes, shared peers or non-account inputs', { timeout: 8_000 }, async t => {
+  const f = await diagnosticFixture(t);
+  assert.throws(() => f.host.invokeGuardedHostDiagnostics('desk', [{ action: 'send' }], startRequest().guard), /PERMISSION_DENIED/);
+  for (const device of ['local', 'host', undefined]) {
+    assert.deepEqual(await f.tools.getPluginRuntimeStatus({ device, pluginId: 'sample' }, task),
+      { ok: true, pluginId: 'sample', scope: 'local' });
+    assert.deepEqual(await f.tools.readHostLogs({ device, query: 'test' }, task),
+      { ok: true, options: { query: 'test' }, scope: 'local' });
+  }
+  assert.equal((await f.tools.readHostLogs({ device: SHARE_A }, task)).ok, false);
+  const plugin = { ...task, hostCaller: { kind: 'plugin' as const, pluginId: 'sample', dataOwnerId: OWNER, ownerGeneration: 1 } };
+  assert.equal((await f.tools.readHostLogs({ device: 'desk' }, plugin)).errorCode, 'NOT_AUTHORIZED');
+  f.state.caller = false;
+  assert.equal((await f.tools.readHostLogs({ device: 'desk' }, task)).errorCode, 'NOT_AUTHORIZED');
+  assert.deepEqual(invoked, []);
+  await f.settle();
+});
+
+test('Host diagnostics stop on an old peer or when authority changes in flight', { timeout: 8_000 }, async t => {
+  const f = await diagnosticFixture(t);
+  const old = f.tools.readHostLogs({ device: 'desk' }, task);
+  await f.reply({ action: 'task-action-capability' }, {});
+  assert.equal((await old).errorCode, 'REMOTE_UNSUPPORTED');
+  assert.equal(invoked.length, 1);
+  const stale = f.tools.getPluginRuntimeStatus({ device: 'desk' }, task);
+  await until(() => invoked.length === 2);
+  f.state.caller = false;
+  await f.negotiate();
+  assert.equal((await stale).errorCode, 'NOT_AUTHORIZED');
+  assert.equal(invoked.length, 2);
+  f.state.caller = true;
+  const logs = f.tools.readHostLogs({ device: 'desk' }, task);
+  await f.negotiate();
+  await until(() => invoked.length === 4);
+  f.state.current = false;
+  await f.reply({ action: 'host-diagnostics-logs', options: {} }, { ok: true, redacted: true, entries: ['stale'] });
+  const res = await logs;
+  assert.equal(res.errorCode, 'NOT_AUTHORIZED');
+  assert.equal('entries' in res, false);
+  await f.settle();
+});
+
+test('Host diagnostics reject unredacted logs, lost links and revoked access without local fallback', { timeout: 8_000 }, async t => {
+  const f = await diagnosticFixture(t);
+  const logs = f.tools.readHostLogs({ device: 'desk' }, task);
+  await f.negotiate();
+  await f.reply({ action: 'host-diagnostics-logs', options: {} }, { ok: true, redacted: false, entries: ['unsafe'] });
+  const invalid = await logs;
+  assert.equal(invalid.errorCode, 'REMOTE_UNAVAILABLE');
+  assert.equal('entries' in invalid, false);
+
+  const plugins = f.tools.getPluginRuntimeStatus({ device: 'desk' }, task);
+  await f.negotiate();
+  await until(() => invoked.length === 4);
+  const pending = f.relay.fromHost('invoke').at(-1)!;
+  f.relay.inject('desk', 'invoke-result', { ok: false, error: { code: 'ACCESS_REVOKED', message: 'revoked' } }, pending.id);
+  assert.equal((await plugins).errorCode, 'REMOTE_ACCESS_REVOKED');
+  f.state.link = false;
+  assert.equal((await f.tools.readHostLogs({ device: 'desk' }, task)).errorCode, 'REMOTE_UNAVAILABLE');
+  assert.equal(invoked.length, 4);
+  await f.settle();
 });

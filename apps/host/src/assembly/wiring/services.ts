@@ -455,6 +455,18 @@ function batchWallpaper(s: BatchSource, realm: () => 'cn' | 'global', current: (
   };
 }
 
+export function hostMarketPorts(s: BatchSource): NonNullable<BatchOnePorts['market']> {
+  const originalQueue = s.inputQueue;
+  return {
+    profileDir: s.profileDir, admission: s.admission, sessionControlAdmission: s.sessionControlAdmission,
+    layout: s.layout, hostWriteRefusal: s.hostWriteRefusal, serverApi: s.serverApi,
+    get plugins() { return s.plugins; }, get account() { return s.account; },
+    get accountUser() { return s.accountUser; }, get currentSessionToken() { return s.currentSessionToken; },
+    inputQueue: { profileHoldGeneration: () => originalQueue.profileHoldGeneration(),
+      profileHoldReason: () => originalQueue.profileHoldReason() },
+  };
+}
+
 export function batchOneSources(s: BatchSource, source: {
   current(): boolean;
   account: BatchAccount;
@@ -473,14 +485,7 @@ export function batchOneSources(s: BatchSource, source: {
   type Queue = NonNullable<ReturnType<NonNullable<BatchOnePorts['sessions']>['queue']>>;
   const queue: Queue = { sessionControls: writer =>
     originalQueue.sessionControls(writer) };
-  const market: NonNullable<BatchOnePorts['market']> = {
-    profileDir: s.profileDir, admission: s.admission, sessionControlAdmission: s.sessionControlAdmission,
-    layout: s.layout, hostWriteRefusal: s.hostWriteRefusal, serverApi: s.serverApi,
-    get plugins() { return s.plugins; }, get account() { return s.account; },
-    get accountUser() { return s.accountUser; }, get currentSessionToken() { return s.currentSessionToken; },
-    inputQueue: { profileHoldGeneration: () => originalQueue.profileHoldGeneration(),
-      profileHoldReason: () => originalQueue.profileHoldReason() },
-  };
+  const market = hostMarketPorts(s);
   const graph = s.agentGraph;
   const token = () => s.currentSessionToken;
   const publish = (channel: string, payload: unknown) => {

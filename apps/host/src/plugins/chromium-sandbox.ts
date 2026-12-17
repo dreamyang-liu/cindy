@@ -1,3 +1,4 @@
+import { mobilePageRelayScript, type MobileRelayOperation } from '../../../desktop/src/main/cindy-brain/runtime/mobilePageRelay.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chromium, type Browser, type BrowserContext, type Page, type JSHandle } from 'playwright-core';
 import type { InstalledGhost } from '../../../desktop/src/shared/ghost.js';
@@ -264,6 +265,15 @@ export function createHeadlessPluginSandbox(ports: HeadlessPluginSandboxPorts) {
   };
   return {
     adapter,
+    async relay(id: string, operation: MobileRelayOperation): Promise<unknown> {
+      assertNotHeld();
+      const target = logic.get(id);
+      if (!target?.partition.current() || target.page.isClosed()) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+      const result = await target.page.evaluate(mobilePageRelayScript(operation));
+      assertNotHeld();
+      if (logic.get(id) !== target || !target.partition.current()) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+      return result;
+    },
     acceptGatewayDelivery(id: string, message: unknown): true {
       assertNotHeld();
       const target = logic.get(id);

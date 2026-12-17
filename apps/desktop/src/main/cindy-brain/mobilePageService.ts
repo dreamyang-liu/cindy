@@ -22,7 +22,6 @@ import { getRemoteOauthContext, notifyOauthCardClosed } from '../plugin-oauth/co
 import type { OauthCardBinding } from '../plugin-oauth/transactions.js';
 import { installedGhostStoragePart } from '../../shared/pluginIdentity.js';
 import { resolvePreferredSystemLocale } from '../../shared/locale.js';
-import { t } from '../i18n.desktop.js';
 import { readGhostReadmeFromDir } from './ghostReadme.js';
 import type { GhostReadmeContent } from '@cindy/plugin-protocol';
 import { createPluginResourceProjection } from './pluginResourceProjection.js';
@@ -76,6 +75,7 @@ interface Page {
   previews?: Map<string, MobilePluginPreview>;
 }
 interface Dependencies {
+  translate: ReturnType<typeof import('../i18n.js').createMainI18n>['t'];
   management?: import('./remotePluginManagement.js').RemotePluginManagement;
   list(): InstalledGhost[];
   listOrder?(): ReadonlyMap<string, NonNullable<RemoteCollectionItem['pluginOrder']>>;
@@ -430,13 +430,13 @@ export class MobilePluginPages {
                 ghostName: ghost.manifest.name,
                 iconDataUrl: ghost.iconDataUrl,
                 body:
-                  t('settings.ghosts.connections.confirmMessage')
+                  this.deps.translate('settings.ghosts.connections.confirmMessage')
                     .replaceAll('{{name}}', ghost.manifest.name)
                     .replaceAll('{{host}}', host) +
                   '\n\n' +
-                  t('settings.ghosts.connections.confirmDetail').replaceAll('{{label}}', label),
-                confirmText: t('settings.ghosts.connections.confirmAllow'),
-                cancelText: t('settings.ghosts.connections.confirmCancel'),
+                  this.deps.translate('settings.ghosts.connections.confirmDetail').replaceAll('{{label}}', label),
+                confirmText: this.deps.translate('settings.ghosts.connections.confirmAllow'),
+                cancelText: this.deps.translate('settings.ghosts.connections.confirmCancel'),
                 danger: false,
               }),
           ),
@@ -657,7 +657,7 @@ export class MobilePluginPages {
     const projection = createPluginResourceProjection({
       ...this.deps,
       find: id => this.ghost(id),
-      translate: t,
+      translate: this.deps.translate,
       pages: true,
       showLocation: true,
     }, this.deps.management ? [

@@ -351,6 +351,7 @@ export interface HostDeviceLinkPorts {
   requestPluginOauth?(peer: string, raw: unknown): Promise<unknown>;
   invalidatePluginOauth?(peer?: string): void;
   remotePlugins?: {
+    market?: Parameters<typeof createHostRemotePluginManagement>[0]['market'];
     runtime: Awaited<ReturnType<typeof createHostPluginRuntime>>;
     transfer?: Pick<Parameters<typeof createHostPackageFilePeer>[0], 'executablePath' | 'iceServers'>;
   };
@@ -1962,6 +1963,7 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
     });
     pluginManagement = createHostRemotePluginManagement({
       runtime: remotePlugins.runtime,
+      market: remotePlugins.market,
       capture: captureMutation,
       captureLink: capturePluginLink,
       captureReceipt: capturePluginReceipt,
@@ -2691,8 +2693,10 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
         }
         if (['ghosts:changed', 'ghosts:runtime-changed', 'ghosts:card-updated', 'ghosts:notify', PLUGIN_ENGINES_CHANGED_CHANNEL].includes(event.channel))
           emit(event.channel, event.payload);
-        if (pluginManagement && event.channel === 'ghosts:changed')
+        if (pluginManagement && event.channel === 'ghosts:changed') {
+          pluginManagement.settings?.invalidate();
           emit(REMOTE_RESOURCE_CHANGED_CHANNEL, { collectionId: PLUGIN_COLLECTION });
+        }
         break;
       case 'interaction_request':
         emit(MAKER_PUSH.INTERACTION_REQUEST, { sessionId: id, request: event.request });
@@ -2962,6 +2966,12 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
         undefined, undefined, guards.beforeDispatch);
     },
     captureRemoteAgentAccess,
+    invokeGuardedHostDiagnostics(peer: string, args: unknown[], guard: DeviceDirectoryReadGuard) {
+      const action = (args[0] as { action?: unknown } | null)?.action;
+      if (args.length !== 1 || (action !== 'task-action-capability' && action !== 'host-diagnostics-plugins' && action !== 'host-diagnostics-logs'))
+        throwIpcError('PERMISSION_DENIED', 'Only host diagnostics can be read');
+      return invokeSameAccountRead(peer, DL_SESSION_HANDOFF_CHANNEL, args, guard);
+    },
     invokeGuardedProviderCatalog(peer: string, args: unknown[], guard: DeviceDirectoryReadGuard) {
       return invokeSameAccountRead(peer, 'maker:provider:list', args, guard);
     },
@@ -3025,6 +3035,7 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
         try { assertPeerAccess(peer); return !offlineControllers.has(peer); }
         catch { return false; }
       }),
+    pluginSettings: () => pluginManagement?.settings,
     canAuthorize: (peer: string) => current() && client.getStatus() === 'online' && deps.canRegister()
       && settings.readDeviceLinkSettings().remoteControlEnabled && !settings.readDeviceLinkSettings().revokedControllers.includes(peer),
     state: () => ({ enabled: settings.readDeviceLinkSettings().remoteControlEnabled,

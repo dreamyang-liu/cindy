@@ -240,7 +240,7 @@ import { createWave4GroupRoomWindowCapabilities } from './assembly/wave4-group-r
 import { createWave4RuntimeOwners, createWave4WindowRegistrar, receiveHostWindowKey } from './agent/wave4/runtimeOwners.js';
 import { startHostProductionOwner } from './assembly/production-owner-startup.js';
 import { createWave4Wiring } from './assembly/wave4-wiring.js';
-import { createLiveRuntimePorts, createModelOperationScope, createSessionControlAdmission, type SharedWiringServices } from './assembly/wiring/services.js';
+import { createLiveRuntimePorts, createModelOperationScope, createSessionControlAdmission, hostMarketPorts, type SharedWiringServices } from './assembly/wiring/services.js';
 
 import { createProviderGroupStore } from '../../desktop/src/main/provider-group/storeCore.js';
 import { createProviderGroupBindings } from '../../desktop/src/main/provider-group/bindings.js';
@@ -286,6 +286,7 @@ import { compactSessionToolResults } from '../../desktop/src/main/localDb/toolRe
 import { createHostAgentAuth } from './agent/auth-service.js';
 import { startMemoryLog } from '../../desktop/src/main/process-monitor/memory-log.js';
 import { createLogger, getCurrentMainLogPath, getLogDir, getLogStreamHealth, initLogger, setCcDebugTailingEnabled } from '../../desktop/src/main/logger.js';
+import { createHostDiagnosticsTools } from './agent/host-diagnostics.js';
 import { readHostMainLogTail, readPluginRuntimeDiagnostics } from '../../desktop/src/main/diagnostics/hostDiagnosticsCore.js';
 import { reapCodexToolTreesSync } from '../../desktop/src/main/codex-tool-tree-reaper.js';
 import { SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/maker-shared/host-channel-contract';
@@ -361,6 +362,7 @@ import { HostCrossRegionPersonalAccountError, hostPackageRegion } from './auth/r
 import { logoutHostSession } from './auth/logout.mjs';
 import { listInstalledPlugins } from './plugins.mjs';
 import { createHostGhostManager } from './plugins-installed.ts';
+import { createHostRemoteMarket } from './plugins/marketServiceOwner.js';
 import { initializeHostPluginRemoteAuthorization } from './plugins/remote-authorization.js';
 import { dataOwnerStorageKey, ownerScopedPath } from '../../desktop/src/main/dataOwnerPath.js';
 import { createPersistedInboxBinding, registerPersistedInboxBinding } from '../../desktop/src/main/hook-control/persistedInboxBinding.js';
@@ -1760,37 +1762,18 @@ async function ensureRuntime(ownerId: string): Promise<void> {
         return input ? hostGroupTools.authorizeOwnerAction(id, input, botId) : Promise.resolve(null);
       },
     },
-    hostDiagnostics: {
-      getPluginRuntimeStatus: async ({ device, pluginId }) => {
-        if (!toolOwnerCurrent()) {
-          return { ok: false, errorCode: 'NOT_AUTHORIZED', message: 'Host account is not ready.' };
-        }
-        const target = device?.trim();
-        if (target && target !== 'local' && target !== currentDeviceId) {
-          return { ok: false, errorCode: 'REMOTE_UNSUPPORTED', message: 'Node Host 暂不支持作为发起端跨电脑查询诊断。', scope: 'remote', deviceId: target };
-        }
-        return { ...(await readLocalHostPluginDiagnostics(pluginId)), scope: 'local' };
+    hostDiagnostics: createHostDiagnosticsTools({
+      current: toolOwnerCurrent,
+      localDeviceId: () => currentDeviceId,
+      localPlugins: readLocalHostPluginDiagnostics,
+      localLogs: readLocalHostLogs,
+      link: () => deviceLink,
+      captureCaller: id => {
+        const input = inputQueue.acceptedInputProvenance(id)?.clientId;
+        return () => !!input && inputQueue.acceptedInputProvenance(id)?.clientId === input &&
+          inputQueue.isActiveInputAccountScoped(id) && !isSessionSharedTaskActive(id);
       },
-      readHostLogs: async ({ device, date, lines, query, scope, level }) => {
-        if (!toolOwnerCurrent()) {
-          return { ok: false, errorCode: 'NOT_AUTHORIZED', message: 'Host account is not ready.' };
-        }
-        const target = device?.trim();
-        if (target && target !== 'local' && target !== currentDeviceId) {
-          return { ok: false, errorCode: 'REMOTE_UNSUPPORTED', message: 'Node Host 暂不支持作为发起端跨电脑查询诊断。', scope: 'remote', deviceId: target };
-        }
-        return {
-          ...(await readLocalHostLogs({
-            ...(date !== undefined ? { date } : {}),
-            ...(lines !== undefined ? { lines } : {}),
-            ...(query !== undefined ? { query } : {}),
-            ...(scope !== undefined ? { scope } : {}),
-            ...(level !== undefined ? { level } : {}),
-          })),
-          scope: 'local',
-        };
-      },
-    },
+    }),
     withInputAttempt: maintenance.withInputAttempt,
     groupTasks: createHostGroupTaskTool({
       activeInput: inputQueue.activeGroupInput, provenance: inputQueue.acceptedInputProvenance,
@@ -2016,6 +1999,7 @@ async function ensureRuntime(ownerId: string): Promise<void> {
     root: (...parts) => ownerScopedPath(dataDir, ownerId, ...parts), credentials,
     identity: () => currentDeviceId && remoteIdentityReady && account.authenticated && accountUser?.id === ownerId
       ? { realm: (account.realm ?? resolveHostRegion()) as 'cn' | 'global', membershipId: ownerId, deviceId: currentDeviceId } : null,
+    settings: () => deviceLink?.pluginSettings(),
     available: peer => deviceLink?.canAuthorize(peer) ?? false,
   });
 
@@ -6298,6 +6282,8 @@ function startDeviceLink(): void {
     },
     remotePlugins: plugins ? {
       runtime: plugins,
+      market: createHostRemoteMarket(hostMarketPorts(hostWiringServices), plugins, hostAssemblyContext,
+        (url, init, check) => hostOutbound.outboundFetch(url, init, check)),
       transfer: chromiumReadiness?.available && chromiumExecutable ? {
         executablePath: chromiumExecutable,
         iceServers: () => resolveDesktopIceServers(() => serverApi(REMOTE_DESKTOP_ICE_CONFIG_PATH, {

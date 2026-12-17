@@ -5,6 +5,7 @@ import { activeOwnerScopeKey, isAppSessionBoundaryPending } from '../../../deskt
 import type { createHostPluginAuthorization } from './authorization.js';
 
 export function initializeHostPluginRemoteAuthorization(options: {
+  settings?(): import('../../../desktop/src/main/cindy-brain/mobilePageService.js').MobilePluginPages | undefined;
   authorization: ReturnType<typeof createHostPluginAuthorization>;
   root(...parts: string[]): string;
   identity(): OauthIdentityScope | null;
@@ -21,6 +22,13 @@ export function initializeHostPluginRemoteAuthorization(options: {
     decrypt: value => options.credentials.decrypt(value.toString('base64')),
   });
   initializePluginOauthCards({
+    settings: {
+      bind: action => options.settings?.()?.settingsBinding(action) ?? null,
+      bindAuthorization: action => options.settings?.()?.settingsAuthorizationBinding(action) ?? null,
+      runAuthorization: action => options.settings?.()?.runSettingsAuthorization(action) ?? false,
+      request: (peer, request) => options.settings?.()?.settingsRequest(peer, request)
+        ?? Promise.reject(new Error('PLUGIN_PAGE_UNAVAILABLE')),
+    },
     bridge: options.authorization.bridge, bots: () => null,
     bindConnection: options.authorization.bindConnection,
     owner: () => identity() ? owner : null,

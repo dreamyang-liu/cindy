@@ -132,6 +132,7 @@ function fixture(namespace: string | null = null,
     async () => '/target/resolved',
   );
   const service = new MobilePluginPages({
+    translate: (key) => key,
     answerModelPicker,
     now: () => Date.now() + nowOffset,
     list: () => [ghost],

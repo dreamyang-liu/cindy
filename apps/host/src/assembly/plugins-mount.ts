@@ -85,14 +85,21 @@ export function withMountedPluginLifecycle<T>(ctx: MountContext, caller: HostIpc
   return runMounted(ctx, caller, action, document);
 }
 
-function runMounted<T>(ctx: MountContext, caller: HostIpcHandlerContext,
+export function installRemoteMarketPlugin(ctx: MountContext, runtime: Environment['runtime'],
+  ...args: Parameters<Lifecycle['installMarket']>) {
+  if (ctx.pluginLifecycleEnvironment?.()?.runtime !== runtime)
+    throwIpcError('PRECONDITION_FAILED', 'Plugin runtime changed');
+  return runMounted(ctx, undefined, service => service.installMarket(...args));
+}
+
+function runMounted<T>(ctx: MountContext, caller: HostIpcHandlerContext | undefined,
   action: (service: Lifecycle) => T, document?: RequestDocumentScope): T {
   const env = ctx.pluginLifecycleEnvironment?.();
   if (!env) throwIpcError('PRECONDITION_FAILED', 'Plugin runtime unavailable');
   const scope = capture(ctx, env, caller, document);
   if (document && (!scope.db || !scope.lease)) throwIpcError('PRECONDITION_FAILED', 'Plugin handover incomplete');
   scope.assertCurrent();
-  caller.registerReplyCheck?.(() => {
+  caller?.registerReplyCheck?.(() => {
     if (!document) {
       caller.assertCallerAuthorized?.();
       return ctx.pluginLifecycleEnvironment?.()?.runtime === env.runtime;

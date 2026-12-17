@@ -4,6 +4,10 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { isValidPluginResourceId, parsePutMyPluginReview, parsePutMyPluginReviewResponse } from '@cindy/plugin-protocol';
 import type { HostIpcHandlerContext } from '@cindy/maker-shared/host-ipc-registry';
+import type { RemotePluginManagementDeps } from '../../../desktop/src/main/cindy-brain/remotePluginManagement.js';
+import { getCurrentDbClientSnapshot } from '../../../desktop/src/main/localDb/client/current.js';
+import { installRemoteMarketPlugin } from '../assembly/plugins-mount.js';
+import type { createHostPluginRuntime } from './runtime.js';
 import { getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../../../desktop/src/main/appSessionState.js';
 import { getUserDataDir } from '../../../desktop/src/main/userDataPath.js';
 import { createMainI18n } from '../../../desktop/src/main/i18n.js';
@@ -58,18 +62,19 @@ interface MarketPorts extends Pick<SharedWiringServices,
 
 type ReviewInput = Parameters<PluginMarketService['putMyReview']>[1];
 
-interface Request {
+interface CatalogRequest {
   readonly signal: AbortSignal;
   readonly runtime: Runtime;
   readonly installed: ReturnType<typeof roster>;
   check(): void;
   deliver(): void;
   verifyInstallation?: (path: string) => void;
-  readonly lease: Lease;
   verifyIcons?: () => void;
   attempted: boolean;
   completed: boolean;
 }
+
+interface Request extends CatalogRequest { readonly lease: Lease }
 
 function changed(): never {
   throwIpcError('PRECONDITION_FAILED', 'The original Plugin market request is no longer current');
@@ -113,7 +118,7 @@ function sourceProjection(runtime: Runtime, icons: PluginMarketLocalIconRequest[
   })]);
 }
 
-async function pinIconFiles(call: Request, icons: PluginMarketLocalIconRequest[]) {
+async function pinIconFiles(call: CatalogRequest, icons: PluginMarketLocalIconRequest[]) {
   const files = new Map<string, () => void>();
   const indexes = new WeakMap<object, () => void>();
   const sources = readOnlyMarketSources(call.runtime.root('plugin-market'), call.check, root => {
@@ -210,7 +215,7 @@ function captureIdentity(ports: MarketPorts, endpoint: () => string) {
 
 type Identity = ReturnType<typeof captureIdentity>;
 
-function marketTransport(ports: MarketPorts, identity: Identity, request: () => Request): Fetcher {
+function marketTransport(ports: MarketPorts, identity: Identity, request: () => CatalogRequest): Fetcher {
   const { runtime, mode, serverRoot } = identity;
   const transport = createHostPluginMarketFetcher(ports.serverApi, () => serverRoot);
   return async <T>(path: string, options: Parameters<Fetcher>[1]) => {
@@ -270,7 +275,7 @@ function marketTransport(ports: MarketPorts, identity: Identity, request: () => 
   };
 }
 
-function createCatalog(ports: MarketPorts, identity: Identity, request: () => Request) {
+function createCatalog(ports: MarketPorts, identity: Identity, request: () => CatalogRequest) {
   const { runtime, manager, mode, dataOwnerId, generation, serverRoot } = identity;
   const endpoint = () => serverRoot;
   const api = new PluginMarketApi(marketTransport(ports, identity, request), () => ports.layout.version, endpoint);
@@ -557,5 +562,84 @@ export function createHostMarketServiceOwner(ports: MarketPorts) {
     'plugin-market:reviews': bind(({ service }, ...args: Parameters<PluginMarketService['reviews']>) => service.reviews(...args)),
     'plugin-market:my-review': bind(({ service }, target: PluginReviewTarget) => service.myReview(target)),
     'plugin-market:put-my-review': bind(({ put }, target: PluginReviewTarget, input: ReviewInput) => put(target, input)),
+  };
+}
+
+export function createHostRemoteMarket(
+  ports: MarketPorts,
+  runtime: Awaited<ReturnType<typeof createHostPluginRuntime>>,
+  context: Parameters<typeof installRemoteMarketPlugin>[0],
+  fetchObject: (url: string | URL | globalThis.Request, init: RequestInit | undefined, check: () => void) => Promise<Response>,
+) {
+  const controllers = new AsyncLocalStorage<() => boolean>();
+  const endpoint = createModelMarketEndpointReader(() => realmOf(ports), ports.layout.configDir);
+  function capture(assertController: () => void, writing: boolean) {
+    assertController();
+    const identity = captureIdentity(ports, endpoint);
+    const { owner, serverRoot, realm, key, manager } = identity;
+    const lease = ports.admission;
+    const session = ports.sessionControlAdmission?.current();
+    const profile = realpathSync.native(ports.profileDir);
+    if (lease && (!session || session.profile !== profile || lease.profile !== profile)) changed();
+    const available = runtime.captureManagementMutation();
+    const holdGeneration = ports.inputQueue.profileHoldGeneration();
+    const originalRevision = revision(runtime);
+    const db = getCurrentDbClientSnapshot();
+    function check() {
+      assertController();
+      available();
+      const next = captureIdentity(ports, endpoint);
+      if (next.runtime !== runtime || next.manager !== manager || next.key !== key ||
+          lease !== ports.admission || session !== ports.sessionControlAdmission?.current() ||
+          db !== getCurrentDbClientSnapshot() || (db && db.userId !== runtime.ownerId) ||
+          ports.hostWriteRefusal() || ports.inputQueue.profileHoldReason() ||
+          holdGeneration !== ports.inputQueue.profileHoldGeneration() ||
+          (!writing && originalRevision !== revision(runtime))) changed();
+      lease?.assertCurrent();
+      session?.assertCurrent();
+    }
+    check();
+    const call: CatalogRequest = {
+      runtime, installed: roster(runtime), check, deliver: check,
+      signal: new AbortController().signal, attempted: false, completed: false,
+    };
+    check();
+    const authority = {
+      scope: () => ({ owner, serverRoot, realm, document: 'device-link', revision: originalRevision, holdGeneration }),
+      assertCurrent: check,
+    };
+    return { identity, call, authority, check };
+  }
+  function browse<T>(invoke: (service: PluginMarketService) => Promise<T>) {
+    const current = controllers.getStore() ?? changed();
+    const { identity, call, authority } = capture(() => { if (!current()) changed(); }, false);
+    const { service } = createCatalog(ports, identity, () => call);
+    return runMarketOperation(authority, () => invoke(service));
+  }
+  const service: NonNullable<RemotePluginManagementDeps['market']> = {
+    installSource: true,
+    snapshot: legacyCatalog => browse(catalog => catalog.snapshot({ discoveryOnly: true, legacyCatalog })),
+    query: input => browse(catalog => catalog.query(input)),
+    recommendations: publishers => browse(catalog => catalog.recommendations(undefined, publishers)),
+    detail: id => browse(catalog => catalog.detail(id)),
+    async install(id, options, prompt, assertCurrent, assertScope) {
+      const { identity, call, check } = capture(assertScope, true);
+      const root = () => identity.serverRoot;
+      const api = new PluginMarketApi(marketTransport(ports, identity, () => call), () => ports.layout.version, root);
+      const writable = () => { check(); assertCurrent(); };
+      writable();
+      // The lifecycle checks expectedInstalledApproval under the installation lock. Once
+      // publication starts, the original approval is replaced and only the scope stays valid.
+      const result = await installRemoteMarketPlugin(context, runtime, id, options, prompt, {
+        api, endpoint: root, assertWritable: check, assertDelivery: check, assertDeferred: check,
+        fetch: (url, init) => fetchObject(url, init, writable),
+      });
+      check();
+      return result;
+    },
+  };
+  return {
+    service,
+    read<T>(current: () => boolean, run: () => Promise<T>) { return controllers.run(current, run); },
   };
 }

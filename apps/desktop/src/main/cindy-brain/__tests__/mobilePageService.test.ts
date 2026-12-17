@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { t } from '../../i18n.desktop.js';
 import { MobilePluginPages } from '../mobilePageService.js';
 import { GhostModelPicker } from '../ghostModelPicker.js';
 import type { InstalledGhost } from '../../../shared/ghost.js';
@@ -41,6 +42,7 @@ function setup(
   let peerGeneration = 0;
   let unreadAt = 42;
   const service = new MobilePluginPages({
+    translate: t,
     ...projection,
     captureController: () => {
       const captured = peerGeneration;

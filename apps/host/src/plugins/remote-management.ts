@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parsePeerAttachmentRef, type PeerAttachment } from '@cindy/device-link';
 import { PLUGIN_MEMBER_UPLOAD_MAX_ARCHIVE_BYTES } from '@cindy/plugin-protocol';
 import { createPluginResourceProjection } from '../../../desktop/src/main/cindy-brain/pluginResourceProjection.js';
+import { createHostRemoteSettings } from './remote-settings.js';
 import { RemotePluginManagement } from '../../../desktop/src/main/cindy-brain/remotePluginManagement.js';
 import { RemoteResourceRegistryError, type RemoteResourceProvider } from '../../../desktop/src/main/device-link/remoteResourceRegistry.js';
 import { ghostInstallApprovalToken } from '../../../desktop/src/shared/ghost.js';
@@ -24,6 +25,7 @@ type Runtime = Awaited<ReturnType<typeof createHostPluginRuntime>>;
 
 export function createHostRemotePluginManagement(options: {
   runtime: Runtime;
+  market?: ReturnType<typeof import('./marketServiceOwner.js').createHostRemoteMarket>;
   capture(peer: string): () => boolean;
   captureLink(peer: string): () => boolean;
   captureReceipt(peer: string): () => boolean;
@@ -114,7 +116,11 @@ export function createHostRemotePluginManagement(options: {
     }
   }
 
+  const settings = createHostRemoteSettings(runtime, options.capture, i18n.t);
+  const pages = settings?.provider();
   const management = new RemotePluginManagement({
+    market: options.market?.service,
+    settingsPage: settings ? true : undefined,
     list, listForRead, find, exposeLocation: false,
     advertiseFileInstall: true,
     capture: options.capture,
@@ -143,8 +149,13 @@ export function createHostRemotePluginManagement(options: {
       get: (context, request) => onLink(context.controllerDeviceId, () => projection.get(context, request)),
       invoke: (context, request) => onLink(context.controllerDeviceId, async () => {
         const peer = context.controllerDeviceId;
-        if (request.actionId.startsWith('management:'))
-          return management.invoke(peer, request);
+        if (pages?.invoke && request.actionId === 'settings:open') return pages.invoke(context, request);
+        if (request.actionId.startsWith('management:')) {
+          const run = () => management.invoke(peer, request);
+          if (options.market && (request.actionId === 'management:snapshot' || request.actionId === 'management:market-detail'))
+            return options.market.read(options.capture(peer), run);
+          return run();
+        }
         if (request.actionId !== 'enable' && request.actionId !== 'disable') {
           throw new RemoteResourceRegistryError('UNSUPPORTED_CAPABILITY', 'Plugin action is unavailable on this computer');
         }
@@ -158,7 +169,11 @@ export function createHostRemotePluginManagement(options: {
         return { effects: [{ kind: 'refresh-collection', collectionId: projection.collection.id }] };
       }),
     } satisfies RemoteResourceProvider,
-    invalidate: () => management.invalidate(),
+    settings,
+    invalidate() {
+      settings?.invalidate();
+      management.invalidate();
+    },
     drain: () => management.drain(),
   };
 }

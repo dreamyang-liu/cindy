@@ -679,7 +679,11 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
       }
       return Promise.reject(new Error('UNSUPPORTED_CAPABILITY: this Host service is not connected'));
     },
-    pageHandler: (ghost, origin, pageCurrent) => createGhostPageHandler({ ghost, origin, isCurrent: () => !pausedReason() && pageCurrent(),
+    pageHandler,
+  });
+  function pageHandler(ghost: InstalledGhost, origin: string, pageCurrent: () => boolean,
+    confirmConnection?: (label: string, host: string) => Promise<boolean>) {
+    return createGhostPageHandler({ ghost, origin, isCurrent: () => !pausedReason() && pageCurrent(),
       ghostKvStore: { read: id => { guard(id)(); return kv.read(id); }, write: (id, value) => { guard(id)(); kv.write(id, value); authorization.changes.emit(id, { source: 'kv' }); },
         captureTarget: id => revision(getGhost(id)), isTargetCurrent: (id, target) => !pausedReason() && current() && target === revision(getGhost(id)) },
       ghostWakeHandler: async id => { assertPluginAvailable(); const item = getGhost(id); if (!item) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
@@ -721,7 +725,7 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
         return handleGhostConnectionsRequest({ ...input, manager: authorization.connections,
           decls: new Map((ghost.manifest.network?.connections ?? []).map(decl => [decl.key,
             { label: decl.label, maxConnections: decl.maxConnections ?? 8 }])),
-          confirmAddHost: async (label, host) => options.confirmConnectionHost?.(input.ghostId, label, host) ?? false,
+          confirmAddHost: confirmConnection ?? (async (label, host) => options.confirmConnectionHost?.(input.ghostId, label, host) ?? false),
           onChanged: key => authorization.changed(input.ghostId, 'connection', key), log });
       },
       ghostModelPickerProvider: null,
@@ -733,8 +737,8 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
         return Response.json(items.map(item => ({ src: `${origin}/media/${item.hash}${item.ext}`, caption: item.label ?? '' })),
           { headers: { 'Cache-Control': 'no-cache' } });
       }, log,
-    }),
-  });
+    });
+  }
   const runtime: GhostRuntime = new GhostRuntime({ adapter: {
     create: ghost => sandbox.adapter.create(cardDelivery.starting(ghost)),
   }, log,
@@ -1701,6 +1705,37 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
     callTool(request: Parameters<GhostPipeDispatcher['callGhostTool']>[0]) {
       assertCurrent();
       return track(dispatcher.callGhostTool(request));
+    },
+    remoteSettings: chromiumFailure || !(options.chromiumExecutable ?? assets.executablePath) ? undefined : {
+      async relay(ghost: InstalledGhost, operation: Parameters<typeof sandbox.relay>[1]) {
+        const id = installedGhostStoragePart(ghost);
+        const available = guard(id);
+        const check = () => {
+          available();
+          if (!isCurrent(ghost)) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+        };
+        check();
+        if (operation.op === 'connect') {
+          const spawned = await runtime.spawn(ghost);
+          check();
+          if (!spawned.ok) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+        }
+        const result = await sandbox.relay(id, operation);
+        check();
+        return result;
+      },
+      async fetch(ghost: InstalledGhost, pathname: string, method: string, body: string | undefined,
+        valid: () => boolean, confirm?: (label: string, host: string) => Promise<boolean>) {
+        const active = () => valid() && isCurrent(ghost) && !profileHoldMessage();
+        if (!active()) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+        const origin = 'https://plugin.invalid';
+        const response = await pageHandler(ghost, origin, active, confirm)(
+          new Request(origin + pathname, { method, body }));
+        const bytes = await response.arrayBuffer();
+        if (!active() || bytes.byteLength > 1_048_576) throw new Error('PLUGIN_PAGE_UNAVAILABLE');
+        return { status: response.status, mime: response.headers.get('content-type') ?? 'application/json',
+          base64: Buffer.from(bytes).toString('base64') };
+      },
     },
     async openPage(id: string, file: string) {
       assertPluginAvailable();
